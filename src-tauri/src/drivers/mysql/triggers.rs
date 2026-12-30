@@ -191,26 +191,24 @@ fn is_ident_byte(byte: u8) -> bool {
 /// Advances past spaces and `/* */`, `-- ` and `#` comments.
 fn skip_trivia(bytes: &[u8], mut at: usize) -> usize {
     loop {
-        match bytes.get(at) {
-            Some(byte) if byte.is_ascii_whitespace() => at += 1,
-            Some(b'#') => {
-                while at < bytes.len() && bytes[at] != b'\n' {
-                    at += 1;
-                }
+        let Some(&byte) = bytes.get(at) else {
+            return at;
+        };
+        if byte.is_ascii_whitespace() {
+            at += 1;
+        } else if byte == b'#' || (byte == b'-' && bytes.get(at + 1) == Some(&b'-')) {
+            // A line comment (`#` or `-- `) runs to the end of the line.
+            while bytes.get(at).is_some_and(|b| *b != b'\n') {
+                at += 1;
             }
-            Some(b'-') if bytes.get(at + 1) == Some(&b'-') => {
-                while at < bytes.len() && bytes[at] != b'\n' {
-                    at += 1;
-                }
+        } else if byte == b'/' && bytes.get(at + 1) == Some(&b'*') {
+            at += 2;
+            while at < bytes.len() && !(bytes[at] == b'*' && bytes.get(at + 1) == Some(&b'/')) {
+                at += 1;
             }
-            Some(b'/') if bytes.get(at + 1) == Some(&b'*') => {
-                at += 2;
-                while at < bytes.len() && !(bytes[at] == b'*' && bytes.get(at + 1) == Some(&b'/')) {
-                    at += 1;
-                }
-                at = (at + 2).min(bytes.len());
-            }
-            _ => return at,
+            at = (at + 2).min(bytes.len());
+        } else {
+            return at;
         }
     }
 }
@@ -261,7 +259,7 @@ fn word_eq(bytes: &[u8], token: Token, keyword: &[u8]) -> bool {
 /// Skips `IF NOT EXISTS` when it follows, otherwise leaves `at` as it was.
 fn skip_if_not_exists(bytes: &[u8], at: usize) -> usize {
     let mut cursor = at;
-    for keyword in [b"IF".as_slice(), b"NOT", b"EXISTS"] {
+    for keyword in [b"IF".as_slice(), b"NOT".as_slice(), b"EXISTS".as_slice()] {
         match next_token(bytes, cursor) {
             Some((token, next)) if word_eq(bytes, token, keyword) => cursor = next,
             _ => return at,
