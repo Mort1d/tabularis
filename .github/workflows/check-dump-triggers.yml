@@ -1,0 +1,94 @@
+name: check dump triggers
+on:
+  push:
+    branches: ['ci/dump-triggers']
+  workflow_dispatch:
+env:
+  CARGO_PROFILE_DEV_DEBUG: 0
+  CARGO_PROFILE_TEST_DEBUG: 0
+  BASE: 65f3e0f75489aca097c036bca65bd963a48288cb
+jobs:
+  sqlite:
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        side: [base, fix]
+    steps:
+      - uses: actions/checkout@v4
+        with: {fetch-depth: 20}
+      - name: main with only the new tests
+        if: matrix.side == 'base'
+        run: |
+          git checkout $BASE -- src-tauri
+          git checkout HEAD -- src-tauri/src/application/database_transfers_tests.rs src-tauri/tests/mysql_table_transfer.rs
+      - uses: dtolnay/rust-toolchain@stable
+        with: {components: 'rustfmt, clippy'}
+      - run: sudo apt-get update && sudo apt-get install -y libwebkit2gtk-4.1-dev libsoup-3.0-dev build-essential libssl-dev libgtk-3-dev libayatana-appindicator3-dev librsvg2-dev
+      - run: mkdir -p packages/web-ui/dist
+      - name: new tests
+        working-directory: src-tauri
+        run: cargo test --locked --no-default-features --lib -- trigger database_transfers table_sql
+      - name: whole library
+        if: matrix.side == 'fix'
+        working-directory: src-tauri
+        run: cargo test --locked --no-default-features --lib --no-fail-fast
+      - name: clippy
+        if: matrix.side == 'fix'
+        working-directory: src-tauri
+        run: cargo clippy --locked --no-default-features --lib 2>&1 | grep -A12 -E 'trigger|database_transfers.rs|table_sql.rs' | head -80 || true
+      - name: rustfmt
+        if: matrix.side == 'fix'
+        working-directory: src-tauri
+        run: rustfmt --edition 2021 --check src/table_sql/trigger_body.rs src/table_sql/trigger_body_tests.rs src/drivers/mysql/triggers.rs src/drivers/mysql/triggers_tests.rs src/application/database_transfers_tests.rs tests/mysql_table_transfer.rs
+  mysql:
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        image: ['mysql:8.4', 'mysql:5.7-debian', 'mariadb:10.11', 'mariadb:11.8']
+        side: [fix]
+        include:
+          - {image: 'mysql:8.4', side: base}
+    steps:
+      - uses: actions/checkout@v4
+        with: {fetch-depth: 20}
+      - name: main with only the new tests
+        if: matrix.side == 'base'
+        run: |
+          git checkout $BASE -- src-tauri
+          git checkout HEAD -- src-tauri/src/application/database_transfers_tests.rs src-tauri/tests/mysql_table_transfer.rs
+      - uses: dtolnay/rust-toolchain@stable
+      - run: sudo apt-get update && sudo apt-get install -y libwebkit2gtk-4.1-dev libsoup-3.0-dev build-essential libssl-dev libgtk-3-dev libayatana-appindicator3-dev librsvg2-dev
+      - run: mkdir -p packages/web-ui/dist
+      - name: start the server
+        run: |
+          tls="$RUNNER_TEMP/tls"; mkdir -p "$tls"
+          openssl req -x509 -newkey rsa:2048 -nodes -days 1 -subj "/CN=localhost" -keyout "$tls/key.pem" -out "$tls/cert.pem"
+          chmod 644 "$tls"/*.pem
+          args=""; case '${{ matrix.image }}' in mariadb*) args="--ssl-cert=/etc/mysql/tls/cert.pem --ssl-key=/etc/mysql/tls/key.pem";; esac
+          docker run --detach --name db --publish 33060:3306 --env MYSQL_ROOT_PASSWORD=password --env MYSQL_DATABASE=testdb --volume "$tls:/etc/mysql/tls:ro" '${{ matrix.image }}' $args
+          client=mysql; case '${{ matrix.image }}' in mariadb*) client=mariadb;; esac
+          for _ in $(seq 1 60); do docker exec db $client -h127.0.0.1 -uroot -ppassword -e 'SELECT VERSION()' 2>/dev/null && exit 0; sleep 2; done
+          docker logs db; exit 1
+      - name: table transfer and dump tests
+        working-directory: src-tauri
+        env:
+          RUST_TEST_THREADS: "1"
+          TABULARIS_TEST_MYSQL: "1"
+          TABULARIS_TEST_MYSQL_HOST: 127.0.0.1
+          TABULARIS_TEST_MYSQL_PORT: "33060"
+          TABULARIS_TEST_MYSQL_USER: root
+          TABULARIS_TEST_MYSQL_PASSWORD: password
+        run: cargo test --locked --no-default-features --test mysql_table_transfer --no-fail-fast -- --include-ignored
+  windows-server:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - run: mkdir -p packages/web-ui/dist
+        shell: bash
+      - working-directory: src-tauri
+        run: cargo build --locked --no-default-features --bin tabularis
+      - uses: actions/upload-artifact@v4
+        with: {name: tabularis-windows, path: src-tauri/target/debug/tabularis.exe}
