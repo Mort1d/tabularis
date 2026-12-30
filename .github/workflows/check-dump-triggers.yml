@@ -70,6 +70,57 @@ jobs:
           TABULARIS_TEST_MYSQL_USER: root
           TABULARIS_TEST_MYSQL_PASSWORD: password
         run: cargo test --locked --no-default-features --test mysql_table_transfer --no-fail-fast -- --include-ignored
+  # Without the header rewrite the schema-qualified-trigger test must fail on
+  # the servers that keep `db.` in SHOW CREATE TRIGGER (MySQL 5.7, MariaDB).
+  qualified-trigger-without-the-fix:
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        image: ['mysql:5.7-debian', 'mariadb:11.8']
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - run: sudo apt-get update && sudo apt-get install -y libwebkit2gtk-4.1-dev libsoup-3.0-dev build-essential libssl-dev libgtk-3-dev libayatana-appindicator3-dev librsvg2-dev
+      - run: mkdir -p packages/web-ui/dist
+      - name: drop the header rewrite, keeping everything else
+        working-directory: src-tauri
+        run: sed -i 's/strip_database_qualifier(&trigger.statement)/trigger.statement.clone()/' src/drivers/mysql/triggers.rs
+      - name: start ${{ matrix.image }} with TLS
+        run: |
+          tls="$RUNNER_TEMP/tls"; mkdir -p "$tls"
+          openssl req -x509 -newkey rsa:2048 -nodes -days 1 -subj "/CN=localhost" -keyout "$tls/key.pem" -out "$tls/cert.pem"
+          chmod 644 "$tls"/*.pem
+          args=""
+          case '${{ matrix.image }}' in
+            mariadb*) args="--ssl-cert=/etc/mysql/tls/cert.pem --ssl-key=/etc/mysql/tls/key.pem" ;;
+          esac
+          docker run --detach --name db --publish 33060:3306 \
+            --env MYSQL_ROOT_PASSWORD=password --env MARIADB_ROOT_PASSWORD=password \
+            --volume "$tls:/etc/mysql/tls:ro" '${{ matrix.image }}' $args
+          client=mysql; case '${{ matrix.image }}' in mariadb*) client=mariadb ;; esac
+          for _ in $(seq 1 60); do
+            docker exec db "$client" -h127.0.0.1 -uroot -ppassword -e 'SELECT VERSION()' 2>/dev/null && exit 0
+            sleep 2
+          done
+          docker logs db; exit 1
+      - name: the test must fail without the rewrite
+        working-directory: src-tauri
+        env:
+          RUST_TEST_THREADS: "1"
+          TABULARIS_TEST_MYSQL: "1"
+          TABULARIS_TEST_MYSQL_HOST: 127.0.0.1
+          TABULARIS_TEST_MYSQL_PORT: "33060"
+          TABULARIS_TEST_MYSQL_USER: root
+          TABULARIS_TEST_MYSQL_PASSWORD: password
+        run: |
+          if cargo test --locked --no-default-features --test mysql_table_transfer \
+            database_dump_restores_a_schema_qualified_trigger_into_another_database \
+            -- --ignored --exact; then
+            echo "::error::the test passed without the header rewrite, so it does not prove the fix"
+            exit 1
+          fi
+          echo "ok: the restore misses the trigger without the rewrite, as expected"
   windows-server:
     runs-on: windows-latest
     steps:
